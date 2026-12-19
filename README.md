@@ -1,2 +1,2 @@
-# pdhgjpdrjgprnhjg-fpgjd-phkj4-0itw-tjaowspdnjfgpsoikfwe-ujtspdlkvSA-kvc
-sgsghsru57y54ugthwqe23t
+# zombix-serverQWRY5DE47UHGIU8GFDE56W257RUJ6IRFHL786E248IF8FEP-78-
+ыпыкрпвукрувкрукрврквкр
