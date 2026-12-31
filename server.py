@@ -1,205 +1,134 @@
+import os, time, json, math, sqlite3, hashlib, hmac, threading
 from flask import Flask, request
 from flask_socketio import SocketIO, emit
-from werkzeug.security import generate_password_hash, check_password_hash
-import json, math, os, sqlite3, threading, time
 
 app = Flask(__name__)
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode='threading')
-
-DB_PATH = os.environ.get("ZOMBIX_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "zombix.db"))
-db = sqlite3.connect(DB_PATH, check_same_thread=False)
+sio = SocketIO(app, cors_allowed_origins="*", async_mode="threading", max_http_buffer_size=2_000_000)
+db = sqlite3.connect(os.environ.get("DB", "zombix.db"), check_same_thread=False)
 lock = threading.RLock()
-db.executescript("""
-CREATE TABLE IF NOT EXISTS users(login TEXT PRIMARY KEY, pw TEXT, nick TEXT, nick_key TEXT UNIQUE, save TEXT);
-CREATE TABLE IF NOT EXISTS bases(id INTEGER PRIMARY KEY, owner TEXT, captured REAL);
-""")
+db.execute("CREATE TABLE IF NOT EXISTS users(login TEXT PRIMARY KEY, salt BLOB, pw BLOB, nick TEXT, save TEXT)")
+db.execute("CREATE TABLE IF NOT EXISTS bases(id INTEGER PRIMARY KEY, owner TEXT)")
+db.commit()
+players = {}   # sid -> состояние
+DMG = {"pistol": 10, "shotgun": 8, "rpg": 35, "acid": 15, "mech": 25, "dog": 7}
+BASES = [(2000, 500), (2000, 2000), (500, 2000)]
 
-players = {}          # sid -> состояние вошедшего игрока
-SHIELD = 120          # секунд захваченную базу нельзя отбить
-MAX_SAVE = 500_000
-# урон, дальность, пауза между ударами, ударов за паузу
-WEAPONS = {"pistol": (8, 900, 0.12, 1), "shotgun": (6, 700, 0.3, 5),
-           "rpg": (30, 1100, 0.3, 1), "sniper": (45, 1600, 0.3, 1),
-           "acid": (20, 900, 0.3, 1), "mech": (25, 160, 0.3, 1),
-           "pet": (5, 500, 0.4, 1)}
-STATE_KEYS = ("x", "y", "px", "py", "dir", "anim", "loc", "char", "bike", "rolling", "pet", "safe")
-
-
-def query(sql, args=()):
+def q(sql, *a):
     with lock:
-        cur = db.execute(sql, args)
-        rows = cur.fetchall()
-        db.commit()
-        return rows
+        r = db.execute(sql, a).fetchall(); db.commit(); return r
 
+def is_safe(p):
+    if p["loc"] == "home": return True
+    return p["loc"] == "bases" and 500 <= p["x"] <= 1500 and 500 <= p["y"] <= 1500
 
-def clean_nick(nick):
-    nick = " ".join(str(nick).split())
-    return nick if 3 <= len(nick) <= 16 else None
-
-
-def nick_taken(nick, login):
-    return bool(query("SELECT 1 FROM users WHERE nick_key=? AND login<>?", (nick.casefold(), login)))
-
+def inside(p, i):
+    bx, by = BASES[i]
+    return p["loc"] == "bases" and bx <= p["x"] <= bx + 1000 and by <= p["y"] <= by + 1000
 
 def bases_info():
-    out = [None, None, None]
-    for i, owner, nick, at in query("SELECT b.id, b.owner, u.nick, b.captured FROM bases b "
-                                    "JOIN users u ON u.login=b.owner"):
-        out[i] = {"login": owner, "nick": nick, "shield": max(0, int(at + SHIELD - time.time()))}
-    return out
+    own = dict(q("SELECT b.id, u.login FROM bases b JOIN users u ON u.login=b.owner"))
+    nick = dict(q("SELECT login, nick FROM users"))
+    return {str(i): {"login": l, "nick": nick[l]} for i, l in own.items()}
 
+def set_owner(i, p):
+    q("REPLACE INTO bases VALUES(?,?)", i, p["login"])
+    sio.emit("bases", bases_info())
+    sio.emit("chat", {"name": "Сервер", "text": f"{p['name']} захватил базу {i+1}"})
 
-def public(p):
-    return {k: p.get(k) for k in STATE_KEYS + ("name",)}
-
-
-def system(text, to=None):
-    socketio.emit("chat", {"name": "Сервер", "text": text, "ts": time.time()}, to=to)
-
-
-@socketio.on("auth")
-def on_auth(data):
-    login = str(data.get("login", "")).strip().lower()
-    password = str(data.get("password", ""))
-    if not (3 <= len(login) <= 20) or not (4 <= len(password) <= 64):
-        return {"ok": False, "error": "Логин от 3 символов, пароль от 4"}
-    with lock:
-        row = query("SELECT pw, nick, save FROM users WHERE login=?", (login,))
-        if data.get("register"):
-            if row:
-                return {"ok": False, "error": "Такой логин уже занят"}
-            nick = clean_nick(data.get("nick") or login)
-            if not nick or nick_taken(nick, login):
-                return {"ok": False, "error": "Ник занят или не 3-16 символов"}
-            query("INSERT INTO users VALUES(?,?,?,?,NULL)",
-                  (login, generate_password_hash(password), nick, nick.casefold()))
-            save = None
-        else:
-            if not row or not check_password_hash(row[0][0], password):
-                time.sleep(1)         # замедляет подбор пароля
-                return {"ok": False, "error": "Неверный логин или пароль"}
-            nick, save = row[0][1], row[0][2]
-    for sid, p in list(players.items()):       # второй вход выбивает первый
-        if p["login"] == login and sid != request.sid:
-            players.pop(sid, None)
-            socketio.emit("kicked", {}, to=sid)
-            socketio.emit("player_left", {"sid": sid})
-    players[request.sid] = {"login": login, "name": nick, "last_seen": 0, "hits": {}}
-    emit("all_players", {s: public(p) for s, p in players.items() if s != request.sid and p["last_seen"]})
+@sio.on("auth")
+def auth(d):
+    login = str(d.get("login", "")).strip().lower()[:20]
+    pw = str(d.get("password", ""))[:64]
+    if len(login) < 3 or len(pw) < 4:
+        return {"error": "Логин от 3, пароль от 4 символов"}
+    row = q("SELECT salt, pw, nick, save FROM users WHERE login=?", login)
+    if d.get("register"):
+        if row: return {"error": "Логин занят"}
+        salt = os.urandom(16)
+        h = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 100_000)
+        q("INSERT INTO users VALUES(?,?,?,?,NULL)", login, salt, h, login)
+        row = [(salt, h, login, None)]
+    if not row or not hmac.compare_digest(row[0][1], hashlib.pbkdf2_hmac("sha256", pw.encode(), row[0][0], 100_000)):
+        return {"error": "Неверный логин или пароль"}
+    for sid, p in list(players.items()):
+        if p["login"] == login and sid != request.sid:  # вход с другого устройства
+            players.pop(sid, None); sio.server.disconnect(sid)
+    players[request.sid] = {"login": login, "name": row[0][2], "x": 0, "y": 0, "loc": "home", "cap": {}, "hits": {}}
     emit("bases", bases_info())
-    return {"ok": True, "login": login, "nick": nick, "save": json.loads(save) if save else None}
+    return {"nick": row[0][2], "login": login, "save": json.loads(row[0][3]) if row[0][3] else None}
 
-
-@socketio.on("save")
-def on_save(data):
+@sio.on("save")
+def save(d):
     p = players.get(request.sid)
-    if not p or not isinstance(data, dict):
-        return {"ok": False}
-    text = json.dumps(data)
-    if len(text) > MAX_SAVE:
-        return {"ok": False}
-    query("UPDATE users SET save=? WHERE login=?", (text, p["login"]))
-    return {"ok": True}
+    if p and isinstance(d, dict):
+        q("UPDATE users SET save=? WHERE login=?", json.dumps(d), p["login"])
+        return True
+    return False
 
-
-@socketio.on("rename")
-def on_rename(data):
+@sio.on("nick")
+def nick(n):
     p = players.get(request.sid)
-    if not p:
-        return
-    nick = clean_nick(data.get("nick", ""))
-    with lock:
-        if not nick or nick_taken(nick, p["login"]):
-            return system("Ник занят или не 3-16 символов", request.sid)
-        query("UPDATE users SET nick=?, nick_key=? WHERE login=?", (nick, nick.casefold(), p["login"]))
-    system(f"{p['name']} теперь {nick}")
-    p["name"] = nick
-    emit("nick", {"nick": nick})
-    socketio.emit("bases", bases_info())
+    n = str(n).strip()[:16]
+    if not p or len(n) < 3: return {"error": "Ник от 3 символов"}
+    if q("SELECT 1 FROM users WHERE lower(nick)=lower(?) AND login<>?", n, p["login"]):
+        return {"error": "Ник занят"}
+    q("UPDATE users SET nick=? WHERE login=?", n, p["login"])
+    p["name"] = n
+    sio.emit("bases", bases_info())
+    return {"nick": n}
 
-
-@socketio.on("state")
-def on_state(data):
+@sio.on("state")
+def state(d):
     p = players.get(request.sid)
-    if not p:
-        return
-    p.update({k: data.get(k) for k in STATE_KEYS})
-    p["last_seen"] = time.time()
-    emit("player_update", dict(public(p), sid=request.sid), broadcast=True, include_self=False)
+    if not p: return
+    for k in ("x", "y", "dir", "anim", "loc", "char", "bike", "rolling", "pet"):
+        p[k] = d.get(k)
+    emit("player_update", {**{k: v for k, v in p.items() if k not in ("cap", "hits", "login")},
+                           "sid": request.sid}, broadcast=True, include_self=False)
+    # захват чужой базы: 10 секунд внутри без владельца
+    own, now = bases_info(), time.time()
+    for i in range(3):
+        o = own.get(str(i))
+        if (o and o["login"] != p["login"] and inside(p, i)
+                and not any(e["login"] == o["login"] and inside(e, i) for e in players.values())):
+            if now - p["cap"].setdefault(i, now) >= 10:
+                p["cap"].pop(i); set_owner(i, p)
+        else:
+            p["cap"].pop(i, None)
 
+@sio.on("claim")
+def claim(i):
+    p = players.get(request.sid)
+    if p and i in (0, 1, 2) and inside(p, i) and str(i) not in bases_info():
+        set_owner(i, p)
 
-@socketio.on("hit")
-def on_hit(data):
-    a, t = players.get(request.sid), players.get(data.get("target"))
-    weapon = data.get("weapon")
-    if not a or not t or a is t or weapon not in WEAPONS:
-        return
-    dmg, reach, pause, burst = WEAPONS[weapon]
+@sio.on("hit")
+def hit(d):
+    a, t = players.get(request.sid), players.get(d.get("target"))
+    w = d.get("weapon")
+    if not a or not t or a is t or w not in DMG: return
+    if a["loc"] != t["loc"] or is_safe(a) or is_safe(t): return
+    reach = {"mech": 160, "dog": 350}.get(w, 900)
     now = time.time()
-    if now - a["last_seen"] > 3 or now - t["last_seen"] > 3:
-        return
-    if a["loc"] != t["loc"] or a["loc"] in ("arena", "private") or a["safe"] or t["safe"]:
-        return
-    part = "pet" if data.get("part") == "pet" and t.get("pet") else "player"
-    tx, ty = (t["px"], t["py"]) if part == "pet" else (t["x"], t["y"])
-    ax, ay = (a["px"], a["py"]) if weapon == "pet" else (a["x"], a["y"])
-    if math.hypot(ax - tx, ay - ty) > reach:
-        return
-    start, count = a["hits"].get(weapon, (0, 0))
-    if now - start >= pause:
-        start, count = now, 0
-    if count >= burst:
-        return
-    a["hits"][weapon] = (start, count + 1)
-    mult = 2 if data.get("mult", 1) >= 2 else 1
-    socketio.emit("damaged", {"amount": dmg * mult, "part": part, "from": a["name"]},
-                  to=data["target"])
+    if math.hypot(a["x"] - t["x"], a["y"] - t["y"]) > reach or now - a["hits"].get(w, 0) < 0.1: return
+    a["hits"][w] = now
+    sio.emit("damaged", {"dmg": DMG[w], "by": a["name"]}, to=d["target"])
 
-
-@socketio.on("died")
-def on_died(data):
+@sio.on("chat")
+def chat(d):
     p = players.get(request.sid)
-    if p:
-        system(f"{str(data.get('by', '?'))[:16]} убил игрока {p['name']}")
+    text = str(d.get("text", ""))[:200].strip()
+    if p and text:
+        sio.emit("chat", {"sid": request.sid, "name": p["name"], "text": text})
 
-
-@socketio.on("capture")
-def on_capture(data):
-    p, i = players.get(request.sid), data.get("base")
-    if not p or i not in (0, 1, 2) or p.get("loc") != "bases":
-        return
-    with lock:
-        old = bases_info()[i]
-        if old and old["login"] == p["login"]:
-            return
-        if old and old["shield"]:
-            return system(f"База под защитой ещё {old['shield']} с", request.sid)
-        query("REPLACE INTO bases VALUES(?,?,?)", (i, p["login"], time.time()))
-    socketio.emit("bases", bases_info())
-    system(f"{p['name']} захватил базу {i + 1}" + (f" у игрока {old['nick']}" if old else ""))
-
-
-@socketio.on("chat")
-def on_chat(data):
-    p = players.get(request.sid)
-    msg = str(data.get("text", ""))[:200]
-    if p and msg.strip():
-        emit("chat", {"sid": request.sid, "name": p["name"], "text": msg, "ts": time.time()}, broadcast=True)
-
-
-@socketio.on("disconnect")
-def on_disconnect():
-    if players.pop(request.sid, None):
-        emit("player_left", {"sid": request.sid}, broadcast=True)
-
+@sio.on("disconnect")
+def bye():
+    players.pop(request.sid, None)
+    sio.emit("player_left", {"sid": request.sid})
 
 @app.route("/")
 def index():
-    return "Zombix Server. Players online: " + str(len(players))
-
+    return f"Zombix Server. Players online: {len(players)}"
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 10000))
-    print("Server starting on port", port)
-    socketio.run(app, host="0.0.0.0", port=port, allow_unsafe_werkzeug=True)
+    sio.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 10000)), allow_unsafe_werkzeug=True)
